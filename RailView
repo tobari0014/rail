@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>電車ビュー・スポットタイム</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
+  <style>
+    html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans JP", sans-serif; }
+    #app { display: grid; grid-template-columns: 320px 1fr; height: 100%; }
+    #sidebar { border-right: 1px solid #ddd; padding: 12px; overflow: auto; }
+    #map { height: 100%; width: 100%; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    .spot { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px; margin: 8px 0; }
+    .grid { display: grid; gap: 8px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    label { font-size: 12px; color: #374151; }
+    input, select, textarea { width: 100%; padding: 8px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 14px; }
+    button { padding: 8px 10px; border: 1px solid #111827; background: #111827; color: white; border-radius: 8px; cursor: pointer; }
+    button.ghost { background: white; color: #111827; }
+    small.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    .pill { padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid #e5e7eb; background: #f9fafb; }
+    .danger { color: #b91c1c; border-color: #fecaca; background: #fff1f2; }
+    .success { color: #065f46; border-color: #a7f3d0; background: #ecfdf5; }
+    .muted { color: #6b7280; }
+    .note { font-size: 12px; color: #6b7280; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <h1>電車ビュー・スポット</h1>
+    <div class="row" style="gap:6px; margin-bottom:8px;">
+      <button id="btn-geolocate" title="現在地へ移動">現在地</button>
+      <button id="btn-add-spot" class="ghost" title="マップをクリックして追加">スポット追加</button>
+      <button id="btn-export" class="ghost">エクスポート</button>
+      <input id="file-import" type="file" accept="application/json" style="display:none;" />
+      <button id="btn-import" class="ghost">インポート</button>
+    </div>
+    <div class="note">マップをクリック → 座標を取得してスポット作成。時刻は <span class="mono">HH:MM</span> を改行区切りで入力（例: 06:15\n06:45）。</div>
+    <hr style="margin:10px 0;"/>
+    <div id="spots"></div>
+  </aside>
+  <div id="map"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+  // --- Utilities ---
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const todayStr = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
+  };
+  const parseTimes = (text) => text.split(/\n|,|\s+/).map(s=>s.trim()).filter(Boolean);
+  const toMinutes = (hhmm) => { const [h,m] = hhmm.split(":").map(Number); return h*60 + m; };
+  const fromMinutes = (mins) => `${pad2(Math.floor(mins/60)%24)}:${pad2(mins%60)}`;
+  const isWeekend = (d=new Date()) => [0,6].includes(d.getDay());
+  const nowMins = () => { const d = new Date(); return d.getHours()*60 + d.getMinutes(); };
+
+  // --- State persistence ---
+  const STORAGE_KEY = 'train_view_spots_v1';
+  const loadState = () => {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || { spots: [] }; }
+    catch { return { spots: [] }; }
+  };
+  const saveState = () => localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  let state = loadState();
+
+  // --- Map init ---
+  const map = L.map('map');
+  const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap' });
+  osm.addTo(map);
+  map.setView([35.681236, 139.767125], 12); // 東京駅あたりデフォルト
+
+  let addMode = false;
+  const markers = new Map();
+
+  function drawMarkers(){
+    // clear old
+    markers.forEach(m => map.removeLayer(m));
+    markers.clear();
+    // add new
+    state.spots.forEach(spot => {
+      const m = L.marker([spot.lat, spot.lng]).addTo(map);
+      m.bindPopup(renderPopupHTML(spot));
+      m.on('click', () => setActive(spot.id));
+      markers.set(spot.id, m);
+    });
+  }
+
+  function renderPopupHTML(spot){
+    const next = nextTimesForSpot(spot, 3);
+    const rows = next.length ? next.map(t => `<span class="pill">${t}</span>`).join(' ') : '<span class="muted">本日予定なし</span>';
+    return `<div><strong>${escapeHTML(spot.name || '無名スポット')}</strong><div style="margin-top:6px;">次の通過: ${rows}</div></div>`;
+  }
+
+  // --- Sidebar rendering ---
+  function render(){
+    drawMarkers();
+    const container = $('#spots');
+    container.innerHTML = '';
+    state.spots.forEach(spot => {
+      const el = document.createElement('div');
+      el.className = 'spot grid';
+      el.innerHTML = `
+        <div class="row" style="justify-content:space-between;">
+          <div><strong>${escapeHTML(spot.name || '無名スポット')}</strong></div>
+          <div class="pill">${spot.lat.toFixed(5)}, ${spot.lng.toFixed(5)}</div>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap;">
+          ${nextTimesForSpot(spot, 3).map(t=>`<span class="pill success">${t}</span>`).join('') || '<span class="pill muted">次の通過なし</span>'}
+        </div>
+        <label>名称<input data-k="name" data-id="${spot.id}" value="${escapeAttr(spot.name)}"/></label>
+        <label>路線名（メモ）<input data-k="line" data-id="${spot.id}" value="${escapeAttr(spot.line||'')}" placeholder="例: JR中央線"/></label>
+        <div class="row" style="gap:6px;">
+          <label style="flex:1;">曜日
+            <select data-k="mode" data-id="${spot.id}">
+              <option value="weekday" ${spot.mode==='weekday'?'selected':''}>平日</option>
+              <option value="weekend" ${spot.mode==='weekend'?'selected':''}>土日祝</option>
+              <option value="both" ${spot.mode==='both'?'selected':''}>共通</option>
+            </select>
+          </label>
+          <label style="flex:1;">表示件数
+            <select data-k="showN" data-id="${spot.id}">
+              ${[1,2,3,5,10].map(n=>`<option value="${n}" ${spot.showN==n?'selected':''}>${n}</option>`).join('')}
+            </select>
+          </label>
+        </div>
+        <label>時刻（HH:MM, 改行区切り）
+          <textarea data-k="times" data-id="${spot.id}" rows="5" placeholder="06:15\n06:45\n07:15">${escapeHTML((spot.times||[]).join('\n'))}</textarea>
+        </label>
+        <details>
+          <summary>クイック生成（間隔ベース）</summary>
+          <div class="row">
+            <input data-k="genStart" data-id="${spot.id}" placeholder="開始 06:00" value="${spot.genStart||''}"/>
+            <input data-k="genEnd" data-id="${spot.id}" placeholder="終了 09:00" value="${spot.genEnd||''}"/>
+            <input data-k="genEvery" data-id="${spot.id}" placeholder="間隔(分) 10" value="${spot.genEvery||''}"/>
+            <button data-action="generate" data-id="${spot.id}" class="ghost">生成</button>
+          </div>
+        </details>
+        <div class="row" style="justify-content:space-between;">
+          <button data-action="focus" data-id="${spot.id}" class="ghost">地図で見る</button>
+          <button data-action="delete" data-id="${spot.id}" class="danger pill">削除</button>
+        </div>
+      `;
+      container.appendChild(el);
+    });
+  }
+
+  function nextTimesForSpot(spot, n){
+    const list = (spot.times||[]).slice().sort((a,b)=>toMinutes(a)-toMinutes(b));
+    const now = nowMins();
+    const after = list.filter(t => toMinutes(t) >= now);
+    const wrap = n - after.length;
+    const res = after.slice(0, n);
+    if (wrap > 0) res.push(...list.slice(0, wrap)); // 翌日の始発を先読み
+    return res;
+  }
+
+  // --- Events ---
+  $('#btn-add-spot').addEventListener('click', () => {
+    addMode = !addMode;
+    $('#btn-add-spot').textContent = addMode ? '追加モード中…（マップをクリック）' : 'スポット追加';
+  });
+
+  map.on('click', (e) => {
+    if (!addMode) return;
+    addMode = false; $('#btn-add-spot').textContent = 'スポット追加';
+    const id = crypto.randomUUID();
+    const spot = {
+      id,
+      name: '新しいスポット',
+      line: '',
+      lat: e.latlng.lat,
+      lng: e.latlng.lng,
+      times: [],
+      mode: 'both',
+      showN: 3,
+      genStart: '', genEnd: '', genEvery: ''
+    };
+    state.spots.push(spot);
+    saveState();
+    render();
+    setActive(id);
+  });
+
+  $('#btn-geolocate').addEventListener('click', () => {
+    map.locate({ setView: true, maxZoom: 16 });
+  });
+
+  $('#btn-export').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `train_view_spots_${todayStr()}.json`; a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  $('#btn-import').addEventListener('click', () => $('#file-import').click());
+  $('#file-import').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const obj = JSON.parse(reader.result);
+        if (obj && Array.isArray(obj.spots)) { state = obj; saveState(); render(); drawMarkers(); }
+        else alert('フォーマット不正');
+      } catch(err){ alert('読み込みエラー: ' + err.message); }
+    };
+    reader.readAsText(file);
+  });
+
+  // delegate inputs
+  $('#sidebar').addEventListener('click', (e) => {
+    const id = e.target.getAttribute('data-id');
+    if (!id) return;
+    const spot = state.spots.find(s=>s.id===id);
+    if (!spot) return;
+    const action = e.target.getAttribute('data-action');
+    if (action === 'delete') {
+      if (confirm('削除しますか？')) {
+        state.spots = state.spots.filter(s=>s.id!==id);
+        saveState(); render(); drawMarkers();
+      }
+    }
+    if (action === 'focus') {
+      map.setView([spot.lat, spot.lng], 16);
+      const m = markers.get(spot.id); if (m) m.openPopup();
+    }
+    if (action === 'generate') {
+      const s = spot.genStart, e2 = spot.genEnd, ev = parseInt(spot.genEvery,10);
+      if (!/^\d{2}:\d{2}$/.test(s) || !/^\d{2}:\d{2}$/.test(e2) || !(ev>0)) { alert('開始/終了(HH:MM)と間隔(分)を正しく入力'); return; }
+      let cur = toMinutes(s), end = toMinutes(e2);
+      const arr = [];
+      while (cur <= end) { arr.push(fromMinutes(cur)); cur += ev; }
+      spot.times = arr; saveState(); render();
+    }
+  });
+
+  $('#sidebar').addEventListener('input', (e) => {
+    const id = e.target.getAttribute('data-id');
+    const key = e.target.getAttribute('data-k');
+    if (!id || !key) return;
+    const spot = state.spots.find(s=>s.id===id);
+    if (!spot) return;
+    if (key === 'times') spot.times = parseTimes(e.target.value);
+    else if (key === 'showN') spot.showN = parseInt(e.target.value, 10);
+    else spot[key] = e.target.value;
+    saveState();
+    // live next-times refresh in marker popup
+    const m = markers.get(spot.id);
+    if (m) m.setPopupContent(renderPopupHTML(spot));
+  });
+
+  function setActive(id){
+    const el = $$(`[data-id="${id}"]`)[0];
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function escapeHTML(str=''){ return str.replace(/[&<>]/g, s=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[s])); }
+  function escapeAttr(str=''){ return str.replace(/"/g, '&quot;'); }
+
+  // --- Demo data (you can delete) ---
+  if (!state.spots.length) {
+    state.spots = [
+      { id: crypto.randomUUID(), name: '丸の内側 高架脇', line: 'JR東海道本線', lat: 35.6815, lng: 139.7648, mode: 'both', showN: 3, times: ['06:10','06:20','06:30','06:40','06:50','07:00','07:10','07:20','07:30'] },
+      { id: crypto.randomUUID(), name: '日本橋川沿いビュースポット', line: 'JR中央線', lat: 35.6889, lng: 139.7736, mode: 'both', showN: 3, times: ['06:05','06:15','06:25','06:35','06:45','06:55','07:05','07:15'] }
+    ];
+    saveState();
+  }
+
+  // refresh next-times every 30s
+  setInterval(() => {
+    // re-render pills in sidebar & popup content
+    render();
+  }, 30000);
+
+  render();
+  drawMarkers();
+</script>
+</body>
+</html>
